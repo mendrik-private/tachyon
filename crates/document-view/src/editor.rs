@@ -1065,6 +1065,9 @@ actions!(
         FormatHeading1,
         FormatHeading2,
         FormatHeading3,
+        FormatHeading4,
+        FormatHeading5,
+        FormatHeading6,
         FormatQuote,
         InsertOrderedList,
         InsertBulletedList,
@@ -3985,18 +3988,25 @@ impl RichDocumentEditor {
         let (mut range, _) = self.selected_byte_range();
         if range.is_empty()
             && self.html_selection.is_none()
-            && let Selection::Text(selection) = &self.selection
+            && let Selection::Text(selection) = self.selection.clone()
             && selection.head.text_offset == 0
-            && let Some((_, item_id, _)) = self
-                .document
-                .snapshot()
-                .list_item_containing(selection.head.node_id)
-            && self.adjust_list_indent(item_id, false, window, cx)
         {
-            return;
+            let node_id = selection.head.node_id;
+            if self.join_backward(node_id, window, cx) {
+                return;
+            }
+            if let Some((_, item_id, _)) = self.document.snapshot().list_item_containing(node_id)
+                && self.adjust_list_indent(item_id, false, window, cx)
+            {
+                return;
+            }
         }
         if range.is_empty() {
             range.start = self.previous_boundary(range.start);
+        }
+        // An empty first block has nothing before it to join: it goes away.
+        if range.is_empty() && self.caret_block_is_empty() {
+            range.end = self.next_boundary(range.end);
         }
         if range.is_empty() {
             window.play_system_bell();
@@ -4007,6 +4017,19 @@ impl RichDocumentEditor {
 
     fn delete(&mut self, _: &Delete, window: &mut Window, cx: &mut Context<Self>) {
         let (mut range, _) = self.selected_byte_range();
+        if range.is_empty()
+            && self.html_selection.is_none()
+            && self.caret_block_is_empty()
+            && let Selection::Text(selection) = self.selection.clone()
+            && self
+                .document
+                .snapshot()
+                .list_item_containing(selection.head.node_id)
+                .is_some()
+            && self.join_backward(selection.head.node_id, window, cx)
+        {
+            return;
+        }
         if range.is_empty() {
             range.end = self.next_boundary(range.end);
         }
@@ -4616,6 +4639,38 @@ impl RichDocumentEditor {
             self.adjust_list_indent(item_id, false, window, cx);
         } else {
             window.focus_prev(cx);
+        }
+    }
+
+    fn caret_block_is_empty(&self) -> bool {
+        matches!(&self.selection, Selection::Text(selection) if selection.is_caret()
+            && self
+                .document
+                .snapshot()
+                .node(selection.head.node_id)
+                .and_then(BlockNode::text)
+                .is_some_and(document_core::RichText::is_empty))
+    }
+
+    fn join_backward(
+        &mut self,
+        node_id: document_core::NodeId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        match self.apply_command(EditCommand::JoinBackward { node_id }) {
+            Ok(result) if !result.dirty_node_ids.is_empty() => {
+                self.refresh_after_transaction(&result);
+                self.last_error = None;
+                cx.emit(EditorEvent::Changed);
+                cx.notify();
+                true
+            }
+            Ok(_) => false,
+            Err(error) => {
+                self.record_error(error, window);
+                false
+            }
         }
     }
 
@@ -7105,6 +7160,15 @@ impl gpui::Render for RichDocumentEditor {
             .on_action(cx.listener(|this, _: &FormatHeading3, window, cx| {
                 this.apply_block_style(BlockStyle::Heading(3), window, cx);
             }))
+            .on_action(cx.listener(|this, _: &FormatHeading4, window, cx| {
+                this.apply_block_style(BlockStyle::Heading(4), window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &FormatHeading5, window, cx| {
+                this.apply_block_style(BlockStyle::Heading(5), window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &FormatHeading6, window, cx| {
+                this.apply_block_style(BlockStyle::Heading(6), window, cx);
+            }))
             .on_action(cx.listener(|this, _: &FormatQuote, window, cx| {
                 this.apply_block_style(BlockStyle::BlockQuote, window, cx);
             }))
@@ -7239,6 +7303,21 @@ impl gpui::Render for RichDocumentEditor {
                                             "Heading 3",
                                             IconName::ALargeSmall,
                                             Box::new(FormatHeading3),
+                                        )
+                                        .menu_with_icon(
+                                            "Heading 4",
+                                            IconName::ALargeSmall,
+                                            Box::new(FormatHeading4),
+                                        )
+                                        .menu_with_icon(
+                                            "Heading 5",
+                                            IconName::ALargeSmall,
+                                            Box::new(FormatHeading5),
+                                        )
+                                        .menu_with_icon(
+                                            "Heading 6",
+                                            IconName::ALargeSmall,
+                                            Box::new(FormatHeading6),
                                         )
                                         .menu_with_icon(
                                             "Numbered list",
@@ -14174,6 +14253,151 @@ mod tests {
             });
         });
         assert!(cx.opened_url().is_none());
+    }
+
+    /// One caret placement followed by editing keys, against the real commands.
+    #[derive(Clone, Copy)]
+    enum Key {
+        Backspace,
+        Delete,
+        Enter,
+    }
+
+    fn after_keys(
+        cx: &mut gpui::TestAppContext,
+        source: &str,
+        caret_after: &str,
+        keys: &[Key],
+    ) -> (String, String) {
+        cx.update(init_editor);
+        let (editor, cx) = cx.add_window_view(|window, cx| {
+            RichDocumentEditor::new(Document::from_markdown(source).unwrap(), window, cx)
+        });
+        let cx: &mut gpui::VisualTestContext = cx;
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            editor.update(cx, |editor, cx| {
+                let offset =
+                    editor.projection.text().find(caret_after).unwrap() + caret_after.len();
+                editor.move_to(offset, window, cx);
+                for key in keys {
+                    match key {
+                        Key::Backspace => editor.backspace(&Backspace, window, cx),
+                        Key::Delete => editor.delete(&Delete, window, cx),
+                        Key::Enter => {
+                            let result = editor.apply_command(EditCommand::SplitSelection).unwrap();
+                            editor.refresh_after_transaction(&result);
+                        }
+                    }
+                }
+                let text = editor.projection.text().to_owned();
+                let offset = editor.cursor_offset();
+                (
+                    editor
+                        .document
+                        .snapshot()
+                        .serialize()
+                        .unwrap()
+                        .trim()
+                        .to_owned(),
+                    text[..offset].to_owned(),
+                )
+            })
+        })
+    }
+
+    #[gpui::test]
+    fn backspace_removes_list_items_without_splitting_the_list(cx: &mut gpui::TestAppContext) {
+        use Key::Backspace as B;
+        for (source, caret, keys, saved, before_caret) in [
+            // Clearing a middle item, then removing it.
+            ("- a\n- b\n- c", "b", &[B, B][..], "- a\n- c", "a"),
+            ("1. a\n2. b\n3. c", "b", &[B, B][..], "1. a\n2. c", "a"),
+        ] {
+            let (actual, caret_text) = after_keys(cx, source, caret, keys);
+            assert_eq!(actual, saved, "{source:?}");
+            assert!(
+                caret_text.ends_with(before_caret),
+                "{source:?}: {caret_text:?}"
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn backspace_folds_an_outdented_item_back_into_one_list(cx: &mut gpui::TestAppContext) {
+        use Key::Backspace as B;
+        let (saved, caret) = after_keys(cx, "- a\n- b\n- c", "a\n", &[B, B]);
+        assert_eq!(saved, "- ab\n- c");
+        assert!(caret.ends_with('a'), "{caret:?}");
+    }
+
+    #[gpui::test]
+    fn backspace_concatenates_neighbouring_lists(cx: &mut gpui::TestAppContext) {
+        let (saved, _) = after_keys(cx, "- a\n\n* b", "a\n", &[Key::Backspace]);
+        let reopened = Document::from_markdown(saved.as_str()).unwrap();
+        assert_eq!(reopened.snapshot().blocks().len(), 1, "{saved:?}");
+    }
+
+    #[gpui::test]
+    fn removing_empty_blocks_keeps_following_formatting(cx: &mut gpui::TestAppContext) {
+        use Key::{Backspace as B, Delete as D, Enter as E};
+        for (source, caret, keys, saved) in [
+            // A cleared first block, by either key.
+            ("gone\n\n# head", "gone", &[B, B, B, B, B][..], "# head"),
+            ("gone\n\n# head", "gone", &[B, B, B, B, D][..], "# head"),
+            ("gone\n\n- a\n- b", "gone", &[B, B, B, B, D][..], "- a\n- b"),
+            ("gone\n\n- a\n- b", "gone", &[B, B, B, B, B][..], "- a\n- b"),
+            ("gone\n\n> q", "gone", &[B, B, B, B, D][..], "> q"),
+            // A blank block opened by Enter, between text and a heading.
+            ("x\n\n# head", "x", &[E, D][..], "x\n\n# head"),
+            ("x\n\n# head", "x", &[E, B][..], "x\n\n# head"),
+            // Delete on an empty list item removes it.
+            ("- a\n- b\n- c", "b", &[B, D][..], "- a\n- c"),
+            // Non-text followers survive.
+            ("gone\n\n---\n\nx", "gone", &[B, B, B, B, D][..], "---\n\nx"),
+        ] {
+            let (actual, _) = after_keys(cx, source, caret, keys);
+            assert_eq!(actual, saved, "{source:?}");
+        }
+    }
+
+    #[gpui::test]
+    fn heading_menu_actions_change_an_existing_heading_level(cx: &mut gpui::TestAppContext) {
+        cx.update(init_editor);
+        let (editor, cx) = cx.add_window_view(|window, cx| {
+            RichDocumentEditor::new(Document::from_markdown("# title\n").unwrap(), window, cx)
+        });
+        let cx: &mut gpui::VisualTestContext = cx;
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            editor.update(cx, |editor, cx| {
+                editor.move_to(1, window, cx);
+                window.focus(&editor.focus_handle, cx);
+            });
+        });
+        cx.run_until_parked();
+        for (action, expected) in [
+            (
+                Box::new(FormatHeading2) as Box<dyn gpui::Action>,
+                "## title",
+            ),
+            (Box::new(FormatHeading6), "###### title"),
+            (Box::new(FormatHeading4), "#### title"),
+            (Box::new(FormatHeading5), "##### title"),
+            (Box::new(FormatParagraph), "title"),
+            (Box::new(FormatHeading3), "### title"),
+        ] {
+            cx.update(|window, cx| window.dispatch_action(action, cx));
+            cx.run_until_parked();
+            cx.update(|_, cx| {
+                let editor = editor.read(cx);
+                assert_eq!(
+                    editor.document.snapshot().serialize().unwrap().trim(),
+                    expected
+                );
+                assert!(editor.last_error.is_none());
+            });
+        }
     }
 
     #[gpui::test]

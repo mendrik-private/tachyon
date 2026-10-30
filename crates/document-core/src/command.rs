@@ -195,6 +195,11 @@ pub enum EditCommand {
     OutdentListItem {
         item_id: NodeId,
     },
+    /// Backspace at the start of a block where text deletion has no boundary
+    /// to cross. Leaves the document unchanged when none of these applies.
+    JoinBackward {
+        node_id: NodeId,
+    },
 }
 
 /// First authoring operation on a retained HTML preview. Conversion and the

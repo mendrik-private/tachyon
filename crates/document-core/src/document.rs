@@ -896,6 +896,13 @@ fn apply_command(state: &mut SnapshotState, command: EditCommand) -> Result<bool
                             content: heading_content(paragraph.id, &paragraph.content)?,
                         })
                     }
+                    (BlockNode::Heading(heading), BlockStyle::Heading(level)) => {
+                        BlockNode::Heading(crate::Heading {
+                            id: heading.id,
+                            level: level.clamp(1, 6),
+                            content: heading.content.clone(),
+                        })
+                    }
                     (BlockNode::Heading(heading), BlockStyle::Paragraph) => {
                         BlockNode::Paragraph(crate::Paragraph {
                             id: heading.id,
@@ -1170,6 +1177,15 @@ fn apply_command(state: &mut SnapshotState, command: EditCommand) -> Result<bool
             }
             Ok(changed)
         }
+        EditCommand::JoinBackward { node_id } => {
+            let Some(position) = join_backward_in_sequence(&mut state.blocks, node_id)? else {
+                return Ok(false);
+            };
+            state.selection = Selection::Text(TextSelection::caret(position));
+            state.structure_changed = true;
+            state.dirty_nodes.insert(position.node_id);
+            Ok(true)
+        }
         EditCommand::OutdentListItem { item_id } => {
             let mut next_id = state.next_node_id;
             let changed = outdent_list_item(&mut state.blocks, item_id, true, &mut next_id)?;
@@ -1265,6 +1281,167 @@ fn update_cell<T>(
     rows[row].cells = cells.into();
     table.rows = rows.into();
     result
+}
+
+/// Lists of one kind that became neighbours read as a single list.
+fn lists_can_join(first: &crate::ListBlock, second: &crate::ListBlock) -> bool {
+    std::mem::discriminant(&first.kind) == std::mem::discriminant(&second.kind)
+}
+
+/// Moves the list at `index` onto the end of the list before it, when both
+/// exist and share a kind. The earlier list keeps its identity and numbering.
+fn join_list_with_previous(sequence: &mut Vec<Arc<BlockNode>>, index: usize) -> bool {
+    if index == 0 || index >= sequence.len() {
+        return false;
+    }
+    let (BlockNode::List(first), BlockNode::List(second)) =
+        (sequence[index - 1].as_ref(), sequence[index].as_ref())
+    else {
+        return false;
+    };
+    if !lists_can_join(first, second) {
+        return false;
+    }
+    let mut items = first.items.to_vec();
+    items.extend(second.items.iter().cloned());
+    let joined = crate::ListBlock {
+        id: first.id,
+        kind: first.kind.clone(),
+        tight: first.tight && second.tight,
+        items: items.into(),
+    };
+    sequence[index - 1] = Arc::new(BlockNode::List(joined));
+    sequence.remove(index);
+    true
+}
+
+/// Backspace at the start of `node_id`, for the boundaries that plain text
+/// deletion cannot cross: leaving an item empty, starting a list that follows
+/// a list of its kind, or sitting directly after a list. `None` means no such
+/// boundary applies and the caller keeps its usual behavior.
+fn join_backward_in_sequence(
+    blocks: &mut BlockSequence,
+    node_id: NodeId,
+) -> Result<Option<DocumentPosition>, DocumentError> {
+    let Some(index) = blocks.top_index_containing(node_id) else {
+        return Ok(None);
+    };
+    if blocks.top_index_of(node_id).is_some() {
+        return join_block_into_previous_list(blocks, index);
+    }
+    let mut block = Arc::clone(blocks.get(index).expect("indexed block"));
+    let found = match Arc::make_mut(&mut block) {
+        BlockNode::List(list) => {
+            let Some(item_index) = list.item_containing(node_id) else {
+                return Ok(None);
+            };
+            let mut items = list.items.to_vec();
+            if items[item_index].blocks.top_index_of(node_id) != Some(0) {
+                let position = join_backward_in_sequence(&mut items[item_index].blocks, node_id)?;
+                if position.is_some() {
+                    list.items = items.into();
+                }
+                position
+            } else if item_index == 0 {
+                let mut sequence = blocks.to_vec();
+                if !join_list_with_previous(&mut sequence, index) {
+                    return Ok(None);
+                }
+                *blocks = BlockSequence::new(sequence);
+                return Ok(Some(DocumentPosition::new(
+                    node_id,
+                    0,
+                    crate::Affinity::Downstream,
+                )));
+            } else {
+                let is_empty = items[item_index].blocks.len() == 1
+                    && blocks
+                        .node(node_id)
+                        .and_then(BlockNode::text)
+                        .is_some_and(crate::RichText::is_empty);
+                let previous = items[..item_index].iter().rev().find_map(|item| {
+                    item.blocks
+                        .iter()
+                        .rev()
+                        .find_map(|block| block.last_editable_position())
+                });
+                let Some(previous) = previous.filter(|_| is_empty) else {
+                    return Ok(None);
+                };
+                items.remove(item_index);
+                // A sole paragraph has no gap left for looseness to survive in.
+                if matches!(items.as_slice(), [item] if item.blocks.len() == 1) {
+                    list.tight = true;
+                }
+                list.items = items.into();
+                Some(previous)
+            }
+        }
+        BlockNode::BlockQuote { blocks, .. }
+        | BlockNode::Alert { blocks, .. }
+        | BlockNode::Definition { blocks, .. }
+        | BlockNode::FootnoteDefinition { blocks, .. } => {
+            join_backward_in_sequence(blocks, node_id)?
+        }
+        BlockNode::Table(table) => match table.cell_containing(node_id) {
+            Some((row, column)) => update_cell(table, row, column, |blocks| {
+                join_backward_in_sequence(blocks, node_id)
+            })?,
+            None => None,
+        },
+        _ => None,
+    };
+    if found.is_some() {
+        let mut sequence = blocks.to_vec();
+        sequence[index] = block;
+        *blocks = BlockSequence::new(sequence);
+    }
+    Ok(found)
+}
+
+/// A block right after a list leaves the sequence: its text continues the
+/// list's last paragraph, and lists it was separating become one again.
+fn join_block_into_previous_list(
+    blocks: &mut BlockSequence,
+    index: usize,
+) -> Result<Option<DocumentPosition>, DocumentError> {
+    if index == 0 {
+        return Ok(None);
+    }
+    let previous = blocks.get(index - 1).expect("previous block");
+    if !matches!(previous.as_ref(), BlockNode::List(_)) {
+        return Ok(None);
+    }
+    let Some(target) = previous.last_editable_position() else {
+        return Ok(None);
+    };
+    let current = blocks.get(index).expect("indexed block");
+    let content = match current.as_ref() {
+        BlockNode::Paragraph(paragraph) => paragraph.content.clone(),
+        BlockNode::Heading(heading) if heading.content.is_empty() => crate::RichText::default(),
+        _ => return Ok(None),
+    };
+    let mut sequence = blocks.to_vec();
+    if !content.is_empty() {
+        if !matches!(blocks.node(target.node_id), Some(BlockNode::Paragraph(_))) {
+            return Ok(None);
+        }
+        let mut list = BlockSequence::new(vec![Arc::clone(previous)]);
+        mutate_node(&mut list, target.node_id, &mut |node| {
+            node.text_mut()
+                .ok_or(PositionError::NotText(target.node_id))?
+                .replace_rich(
+                    target.node_id,
+                    target.text_offset..target.text_offset,
+                    &content,
+                )
+        })?;
+        sequence[index - 1] = Arc::clone(list.get(0).expect("the list stays"));
+    }
+    sequence.remove(index);
+    join_list_with_previous(&mut sequence, index);
+    *blocks = BlockSequence::new(sequence);
+    Ok(Some(target))
 }
 
 enum OutdentResult {
@@ -1630,6 +1807,23 @@ fn replace_tree_selection(
         .end_block
         .text()
         .ok_or(PositionError::NotText(range.end.node_id))?;
+    if removes_start_block(&state.blocks, &range, &replacement, end_text) {
+        let mut end = range.end_block.as_ref().clone();
+        *end.text_mut()
+            .ok_or(PositionError::NotText(range.end.node_id))? =
+            end_text.slice(range.end.text_offset..end_text.len());
+        let blocks = range.splice(
+            &state.blocks,
+            &[],
+            &[Arc::new(end)],
+            &mut state.next_node_id,
+        )?;
+        let caret = caret_after(range.end.node_id, 0);
+        state.blocks = blocks;
+        state.structure_changed = true;
+        state.selection = caret;
+        return Ok(true);
+    }
     let empty = crate::RichText::default();
     let (suffix, suffix_start) = if range.same_flow() {
         (end_text, range.end.text_offset)
@@ -1682,6 +1876,40 @@ fn replace_tree_selection(
     state.structure_changed = true;
     state.selection = caret;
     Ok(true)
+}
+
+/// Deleting away the whole start block must not recast what follows it: the
+/// end block survives with its own kind, whichever container holds it. A
+/// start and end both wholly selected still collapse into the start block, and
+/// a table keeps every cell it has.
+fn removes_start_block(
+    blocks: &BlockSequence,
+    range: &crate::tree_selection::TreeRange<'_>,
+    replacement: &SelectionText<'_>,
+    end_text: &crate::RichText,
+) -> bool {
+    let replaced = match replacement {
+        SelectionText::Plain(text) => !text.is_empty(),
+        SelectionText::Rich(text) => !text.is_empty(),
+    };
+    if replaced || range.start.text_offset != 0 {
+        return false;
+    }
+    let start_is_empty = range
+        .start_block
+        .text()
+        .is_some_and(crate::RichText::is_empty);
+    if !start_is_empty && range.end.text_offset == end_text.len() && !end_text.is_empty() {
+        return false;
+    }
+    if range.same_flow() {
+        return true;
+    }
+    let mut in_table_cell = false;
+    blocks.descend(range.start.node_id, &mut |step| {
+        in_table_cell |= matches!(step, PathStep::TableCell { .. });
+    });
+    !in_table_cell
 }
 
 fn paste_markdown(state: &mut SnapshotState, markdown: &str) -> Result<bool, DocumentError> {
@@ -4154,6 +4382,9 @@ mod tests {
                     ][random(&mut seed) as usize % 4]
                         .clone(),
                 },
+                2 if random(&mut seed).is_multiple_of(2) => {
+                    EditCommand::JoinBackward { node_id: *node_id }
+                }
                 2 => EditCommand::SplitSelection,
                 3 => EditCommand::InsertBlockAfterSelection {
                     kind: [
@@ -4412,6 +4643,366 @@ mod tests {
             document.snapshot().serialize().expect("serialize"),
             "- a\n- b"
         );
+    }
+
+    fn caret_at(document: &mut Document, text: &str, offset: usize) -> NodeId {
+        let node = leaf_with_text(document.snapshot().blocks(), text).expect("leaf");
+        document
+            .apply(EditCommand::SetSelection(Selection::Text(
+                TextSelection::caret(DocumentPosition::new(node, offset, Affinity::Downstream)),
+            )))
+            .expect("caret");
+        node
+    }
+
+    fn caret_position(document: &Document) -> (String, usize) {
+        let snapshot = document.snapshot();
+        let Selection::Text(selection) = snapshot.selection() else {
+            panic!("text selection");
+        };
+        assert!(snapshot.validates_position(selection.head));
+        (
+            snapshot
+                .node(selection.head.node_id)
+                .and_then(BlockNode::text)
+                .expect("text")
+                .as_string(),
+            selection.head.text_offset,
+        )
+    }
+
+    #[test]
+    fn join_backward_removes_an_empty_item_and_keeps_one_list() {
+        for (source, expected, caret) in [
+            ("- a\n- b\n- c", "[a, c]", ("a", 1)),
+            ("1. a\n2. b\n3. c", "[a, c]", ("a", 1)),
+            ("- [ ] a\n- [ ] b\n- [ ] c", "[a, c]", ("a", 1)),
+            ("- a\n- b", "[a]", ("a", 1)),
+            ("- x\n  - a\n  - b\n  - c", "[x [a, c]]", ("a", 1)),
+            ("> - a\n> - b\n> - c", "[a, c]", ("a", 1)),
+        ] {
+            let mut document = Document::from_markdown(source).expect("document");
+            let node = caret_at(&mut document, "b", 1);
+            document
+                .apply(EditCommand::ReplaceText {
+                    node_id: node,
+                    range: 0..1,
+                    text: String::new(),
+                    selection_after: None,
+                    typing: false,
+                })
+                .expect("empty the item");
+            document
+                .apply(EditCommand::JoinBackward { node_id: node })
+                .expect("join");
+            let snapshot = document.snapshot();
+            validate_tree(snapshot.blocks()).expect("valid tree");
+            let blocks = match snapshot.blocks().get(0).map(AsRef::as_ref) {
+                Some(BlockNode::BlockQuote { blocks, .. }) => blocks.clone(),
+                _ => snapshot.blocks().clone(),
+            };
+            assert_eq!(outline(&blocks), expected, "{source:?}");
+            assert_eq!(caret_position(&document), (caret.0.to_owned(), caret.1));
+            let saved = snapshot.serialize().expect("serialize");
+            let reopened = Document::from_markdown(saved.as_str()).expect("reopen");
+            assert_eq!(
+                outline(reopened.snapshot().blocks()),
+                outline(snapshot.blocks()),
+                "reopen: {saved:?}"
+            );
+            document.undo().expect("undo");
+            assert!(
+                leaf_with_text(document.snapshot().blocks(), "").is_some(),
+                "{source:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn join_backward_reunites_lists_split_by_outdenting() {
+        let mut document = Document::from_markdown("- a\n- b\n- c").expect("document");
+        let node = caret_at(&mut document, "b", 0);
+        let item_id = item_with_text(document.snapshot().blocks(), "b").expect("item");
+        document
+            .apply(EditCommand::OutdentListItem { item_id })
+            .expect("outdent");
+        assert_eq!(outline(document.snapshot().blocks()), "[a] b [c]");
+        document
+            .apply(EditCommand::JoinBackward { node_id: node })
+            .expect("join");
+        assert_saved_outline(&document, "[ab, c]");
+        assert_eq!(caret_position(&document), ("ab".to_owned(), 1));
+        document.undo().expect("undo");
+        assert_eq!(outline(document.snapshot().blocks()), "[a] b [c]");
+
+        // An escaped empty paragraph leaves nothing behind.
+        let mut document = Document::from_markdown("- a\n- c").expect("document");
+        caret_at(&mut document, "a", 1);
+        document.apply(EditCommand::SplitSelection).expect("item");
+        document.apply(EditCommand::SplitSelection).expect("escape");
+        assert_eq!(outline(document.snapshot().blocks()), "[a]  [c]");
+        let Selection::Text(selection) = document.snapshot().selection().clone() else {
+            panic!("text selection");
+        };
+        document
+            .apply(EditCommand::JoinBackward {
+                node_id: selection.head.node_id,
+            })
+            .expect("join");
+        assert_saved_outline(&document, "[a, c]");
+        assert_eq!(caret_position(&document), ("a".to_owned(), 1));
+
+        // Ordered numbering stays with the surviving first list.
+        let mut document = Document::from_markdown("3. a\n4. b\n5. c").expect("document");
+        let node = caret_at(&mut document, "b", 0);
+        let item_id = item_with_text(document.snapshot().blocks(), "b").expect("item");
+        document
+            .apply(EditCommand::OutdentListItem { item_id })
+            .expect("outdent");
+        document
+            .apply(EditCommand::JoinBackward { node_id: node })
+            .expect("join");
+        let saved = assert_saved_outline(&document, "[ab, c]");
+        assert!(saved.starts_with("3."), "{saved:?}");
+    }
+
+    #[test]
+    fn join_backward_concatenates_adjacent_lists_of_one_kind_only() {
+        let mut document = Document::from_markdown("- a\n\n* b\n* c").expect("document");
+        assert_eq!(outline(document.snapshot().blocks()), "[a] [b, c]");
+        let node = caret_at(&mut document, "b", 0);
+        document
+            .apply(EditCommand::JoinBackward { node_id: node })
+            .expect("join");
+        assert_eq!(outline(document.snapshot().blocks()), "[a, b, c]");
+        assert_eq!(caret_position(&document), ("b".to_owned(), 0));
+
+        let mut document = Document::from_markdown("- a\n\n1. b").expect("document");
+        let node = caret_at(&mut document, "b", 0);
+        let result = document
+            .apply(EditCommand::JoinBackward { node_id: node })
+            .expect("no join");
+        assert!(result.dirty_node_ids.is_empty());
+        assert_eq!(outline(document.snapshot().blocks()), "[a] [b]");
+    }
+
+    #[test]
+    fn join_backward_leaves_other_boundaries_alone() {
+        for (source, target) in [
+            ("para\n\nnext", "next"),
+            ("- a\n- b", "a"),
+            ("- a\n- b", "b"),
+            ("- a\n\n# h", "h"),
+            ("| x |\n| - |\n| y |", "y"),
+        ] {
+            let mut document = Document::from_markdown(source).expect("document");
+            let before = document.snapshot().serialize().expect("serialize");
+            let node = caret_at(&mut document, target, 0);
+            let result = document
+                .apply(EditCommand::JoinBackward { node_id: node })
+                .expect("no join");
+            assert!(result.dirty_node_ids.is_empty(), "{source:?}");
+            assert_eq!(document.snapshot().serialize().expect("serialize"), before);
+        }
+    }
+
+    #[test]
+    fn headings_change_level_and_keep_inline_styles() {
+        let mut document = Document::from_markdown("# one **two**").expect("document");
+        let node_id = document.snapshot().blocks().get(0).expect("block").id();
+        for level in [2, 6, 1, 3] {
+            document
+                .apply(EditCommand::SetBlockStyle {
+                    node_id,
+                    style: BlockStyle::Heading(level),
+                })
+                .expect("level");
+            assert_block_shapes_reopen(&document, &[(&format!("h{level}"), "one two")]);
+        }
+        assert_eq!(
+            document.snapshot().serialize().expect("serialize"),
+            "### one **two**"
+        );
+        document.undo().expect("undo");
+        assert_block_shapes_reopen(&document, &[("h1", "one two")]);
+    }
+
+    #[test]
+    fn deleting_a_leading_block_keeps_the_following_block_kind() {
+        // (source, first block's text, second block's end offset, expected)
+        for (source, from, to_offset, expected) in [
+            ("para\n\n# head", "para", 0, vec![("h1", "head")]),
+            ("para\n\n## head", "para", 2, vec![("h2", "ad")]),
+            ("# one\n\ntext", "one", 0, vec![("p", "text")]),
+            ("para\n\n# head", "para", 4, vec![("p", "")]),
+        ] {
+            let mut document = Document::from_markdown(source).expect("document");
+            let snapshot = document.snapshot();
+            let anchor = leaf_with_text(snapshot.blocks(), from).expect("from");
+            let head = snapshot.blocks().get(1).expect("second block").id();
+            document
+                .apply(EditCommand::SetSelection(Selection::Text(TextSelection {
+                    anchor: DocumentPosition::new(anchor, 0, Affinity::Downstream),
+                    head: DocumentPosition::new(head, to_offset, Affinity::Upstream),
+                })))
+                .expect("selection");
+            document
+                .apply(EditCommand::ReplaceSelection {
+                    text: String::new(),
+                    typing: false,
+                })
+                .expect("delete");
+            assert_block_shapes_reopen(&document, &expected);
+            let saved_undo = document.undo().expect("undo").serialize().expect("source");
+            assert_eq!(saved_undo, source);
+        }
+
+        let mut document = Document::from_markdown("para\n\n```\ncode\n```").expect("document");
+        let snapshot = document.snapshot();
+        let anchor = leaf_with_text(snapshot.blocks(), "para").expect("from");
+        let head = snapshot.blocks().get(1).expect("code").id();
+        document
+            .apply(EditCommand::SetSelection(Selection::Text(TextSelection {
+                anchor: DocumentPosition::new(anchor, 0, Affinity::Downstream),
+                head: DocumentPosition::new(head, 0, Affinity::Upstream),
+            })))
+            .expect("selection");
+        document
+            .apply(EditCommand::ReplaceSelection {
+                text: String::new(),
+                typing: false,
+            })
+            .expect("delete");
+        assert_eq!(block_shapes(&document)[0].0, "code");
+
+        // Typing over the range still lands in the start block.
+        let mut document = Document::from_markdown("para\n\n# head").expect("document");
+        let snapshot = document.snapshot();
+        let anchor = leaf_with_text(snapshot.blocks(), "para").expect("from");
+        let head = leaf_with_text(snapshot.blocks(), "head").expect("to");
+        document
+            .apply(EditCommand::SetSelection(Selection::Text(TextSelection {
+                anchor: DocumentPosition::new(anchor, 0, Affinity::Downstream),
+                head: DocumentPosition::new(head, 0, Affinity::Upstream),
+            })))
+            .expect("selection");
+        document
+            .apply(EditCommand::ReplaceSelection {
+                text: "x".into(),
+                typing: false,
+            })
+            .expect("replace");
+        assert_block_shapes_reopen(&document, &[("p", "xhead")]);
+    }
+
+    #[test]
+    fn deleting_a_first_block_leaves_the_same_source_as_delete_block() {
+        let select_and_delete = {
+            let mut document = Document::from_markdown("one\n\n# head").expect("document");
+            let snapshot = document.snapshot();
+            let anchor = snapshot.blocks().get(0).expect("first").id();
+            let head = snapshot.blocks().get(1).expect("second").id();
+            document
+                .apply(EditCommand::SetSelection(Selection::Text(TextSelection {
+                    anchor: DocumentPosition::new(anchor, 0, Affinity::Downstream),
+                    head: DocumentPosition::new(head, 0, Affinity::Upstream),
+                })))
+                .expect("selection");
+            document
+                .apply(EditCommand::ReplaceSelection {
+                    text: String::new(),
+                    typing: false,
+                })
+                .expect("delete");
+            document.snapshot().serialize().expect("serialize")
+        };
+        let delete_block = {
+            let mut document = Document::from_markdown("one\n\n# head").expect("document");
+            let node_id = document.snapshot().blocks().get(0).expect("first").id();
+            document
+                .apply(EditCommand::DeleteBlock { node_id })
+                .expect("delete");
+            document.snapshot().serialize().expect("serialize")
+        };
+        assert_eq!(select_and_delete, delete_block);
+    }
+
+    #[test]
+    fn removing_an_empty_block_keeps_whatever_follows_intact() {
+        for (source, kept) in [
+            ("# gone\n\n# head", "# head"),
+            ("# gone\n\n- a\n- b", "- a\n- b"),
+            ("# gone\n\n> quote", "> quote"),
+            ("# gone\n\n```\ncode\n```", "```\ncode\n```"),
+            ("# gone\n\n| x |\n| - |\n| y |", "| x |\n| - |\n| y |"),
+        ] {
+            let mut document = Document::from_markdown(source).expect("document");
+            let snapshot = document.snapshot();
+            let gone = snapshot.blocks().get(0).expect("first").id();
+            let follower = snapshot
+                .blocks()
+                .get(1)
+                .expect("second")
+                .first_editable_position()
+                .expect("follower text");
+            document
+                .apply(EditCommand::ReplaceText {
+                    node_id: gone,
+                    range: 0.."gone".len(),
+                    text: String::new(),
+                    selection_after: None,
+                    typing: false,
+                })
+                .expect("empty");
+            document
+                .apply(EditCommand::SetSelection(Selection::Text(TextSelection {
+                    anchor: DocumentPosition::new(gone, 0, Affinity::Downstream),
+                    head: follower,
+                })))
+                .expect("selection");
+            document
+                .apply(EditCommand::ReplaceSelection {
+                    text: String::new(),
+                    typing: false,
+                })
+                .expect("delete");
+            let snapshot = document.snapshot();
+            validate_tree(snapshot.blocks()).expect("valid tree");
+            assert_eq!(snapshot.serialize().expect("serialize").trim(), kept);
+            assert_eq!(caret_position(&document).1, 0);
+        }
+
+        // Table cells never vanish, even when an empty one is the start.
+        let source = "| a | b |\n| - | - |\n| c | d |";
+        let mut document = Document::from_markdown(source).expect("document");
+        let snapshot = document.snapshot();
+        let a = leaf_with_text(snapshot.blocks(), "a").expect("a");
+        let b = leaf_with_text(snapshot.blocks(), "b").expect("b");
+        document
+            .apply(EditCommand::ReplaceText {
+                node_id: a,
+                range: 0..1,
+                text: String::new(),
+                selection_after: None,
+                typing: false,
+            })
+            .expect("empty");
+        document
+            .apply(EditCommand::SetSelection(Selection::Text(TextSelection {
+                anchor: DocumentPosition::new(a, 0, Affinity::Downstream),
+                head: DocumentPosition::new(b, 0, Affinity::Upstream),
+            })))
+            .expect("selection");
+        document
+            .apply(EditCommand::ReplaceSelection {
+                text: String::new(),
+                typing: false,
+            })
+            .expect("delete");
+        let snapshot = document.snapshot();
+        validate_tree(snapshot.blocks()).expect("valid tree");
+        assert!(snapshot.node(a).is_some(), "the empty cell stays");
+        assert!(snapshot.node(b).is_some());
     }
 
     fn block_shapes(document: &Document) -> Vec<(String, String)> {
